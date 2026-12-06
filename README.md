@@ -9,6 +9,9 @@ Problem
 
 - Evaluation of cleaning rate
 
+![Case schematic](doc/jetCleanSchematic.jpg)
+
+
 Demo of OpenFOAM custom post processing
 ========================================
 - streamlines plots
@@ -23,3 +26,5 @@ Demo of OpenFOAM custom post processing
 Dependencies
 ============
 [OpenFOAM-10](https://github.com/OpenFOAM/OpenFOAM-10)
+
+[OpenFOAM postProcessing utils] TBA
