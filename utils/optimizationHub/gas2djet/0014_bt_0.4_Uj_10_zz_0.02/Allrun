@@ -33,14 +33,14 @@ runApplication $(getApplication)
 # case visualization
 UTILPATH="../../../../utils"
 $UTILPATH/plotContours.py --field particles --iso 0.05 --dir ./postProcessing/midXYPlane
-$UTILPATH/plotStreamlines.py U.air
-$UTILPATH/plotStreamlines.py U.particles
+$UTILPATH/plotStreamlines.py U.air --color alpha.particles
+$UTILPATH/plotStreamlines.py U.particles --color U.particles
 gnuplot -c cropResidualsTotal save
 gnuplot -c cropAlphaVol save
 
 #combine in the dashboard
 $UTILPATH/caseDash.py
-rm residualsTotal.png Uair.png Uparticles.png particles_contour.png solidsVolTotal.png
+rm residualsTotal.png Uair.png Uparticles.png particles_contours.png solidsVolTotal.png
 
 
 #------------------------------------------------------------------------------

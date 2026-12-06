@@ -30,15 +30,16 @@ runApplication setFields
 runApplication $(getApplication)
 
 # case visualization
-../../../utils/plotContours.py --field particles --iso 0.05 --dir ./postProcessing/midXYPlane
-../../../utils/plotStreamlines.py U.air
-../../../utils/plotStreamlines.py U.particles
+UTILPATH="../../../../utils"
+echo "Running plotContours.py for particles ..."
+$UTILPATH/plotContours.py --field particles --iso 0.05 --dir ./postProcessing/midXYPlane
+$UTILPATH/plotStreamlines.py U.air --color alpha.particles
+$UTILPATH/plotStreamlines.py U.particles --color U.particles
 gnuplot -c cropResidualsTotal save
 gnuplot -c cropAlphaVol save
 
 #combine in the dashboard
-../../../utils/caseDash.py
-rm residualsTotal.png Uair.png Uparticles.png particles_contour.png solidsVolTotal.png
-
+$UTILPATH/caseDash.py
+rm residualsTotal.png Uair.png Uparticles.png particles_contours.png solidsVolTotal.png                                              
 
 #------------------------------------------------------------------------------

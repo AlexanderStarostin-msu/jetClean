@@ -14,12 +14,6 @@ Usage (run in an OpenFOAM case directory; writes <field without dots>.png, e.g. 
 Only numpy, scipy and matplotlib are needed; mesh and fields are read directly
 (ascii or binary), no ParaView or OpenFOAM installation is required.
 
-Settings: style and layout heuristics are read from plotStreamlines node in utils.cfg next to this
-script (then from --config FILE, which needs only the keys to change; --print-config shows
-all settings with their documentation).  All sizes are relative: [L] fractions of the
-characteristic length L = sqrt(area) of the cross-section, [em] multiples of the font size.
-Class diagrams: doc/plotStreamlines_uml.md.
-
 How the streamlines are built
 -----------------------------
 1.  Cross-section: the polyMesh (any polyhedral cells) is cut by the plane.  Every cut
@@ -41,6 +35,14 @@ How the streamlines are built
     streamlines and are placed by a greedy, collision-checked layout: no two arrows
     intersect, arrows follow their streamline and are spread evenly.
 
+Settings and scaling
+--------------------
+Tuning and presentation settings are read from plotStreamlines.cfg.json next to this
+script (see PlotSettings; --config / --write-config).  Every drawn size is a fraction of
+the characteristic length L = sqrt(width * height) of the cross-section, which is drawn
+figure.characteristic_size_inches long (see DrawingScale), so geometrically similar
+domains give identical pictures.  Class diagrams: docs/README.md.
+
 Colouring: black (default), or any field of the time step (--color FIELD: scalars by
 value, vectors by magnitude; units taken from the field's dimensions); --color alone
 colours by the magnitude of the plotted velocity.
@@ -49,11 +51,10 @@ colours by the magnitude of the plotted velocity.
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import re
 import sys
-from dataclasses import dataclass, field as dataclass_field, fields, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -61,13 +62,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 # --------------------------------------------------------------------------------------
-# Constants
+# Invariants (OpenFOAM conventions, command-line keywords) - not settings
 # --------------------------------------------------------------------------------------
-
-# Numerical tolerances (relative to the characteristic length of the section) - not settings
-PLANE_DEGENERACY_TOLERANCE = 1e-9      # mesh points closer to the plane are nudged off it
-ON_BOUNDARY_TOLERANCE = 1e-7           # a point this close to a boundary segment lies on it
-CONFIG_FILE_NAME = "utils.cfg"   # shared settings file looked up next to this script
 
 FIELD_FILE_COMPONENTS = {"scalar": 1, "label": 1, "vector": 3, "sphericalTensor": 1,
                          "symmTensor": 6, "tensor": 9}
@@ -78,204 +74,213 @@ NAMED_PLANES = {  # name -> (first in-plane axis, second in-plane axis)
 }
 BLACK_COLOR = "black"                  # --color black: no colouring (same as no --color)
 VELOCITY_MAGNITUDE_COLOR = "magnitude" # --color magnitude: same as --color without a name
+POINTS_PER_INCH = 72.0
+SETTINGS_FILE_NAME = "plotStreamlines.cfg.json"   # looked up next to this script
 
 
 # --------------------------------------------------------------------------------------
-# Settings (defaults below; overridden by plotStreamlines.cfg.json and --config files)
+# Settings (defaults below; overridden by plotStreamlines.cfg.json next to the script)
 #
-# Size convention - nothing is an absolute size except where stated:
-#   [L]   fraction of the characteristic length L of the cross-section (sqrt of its area);
-#         used for everything drawn in the plot: line widths, arrows, spacings, fonts
-#   [em]  multiple of the font size; used for text layout (margins, gaps)
-#   [-]   dimensionless (counts, ratios, angles, percentiles)
+# Units:  *_fraction  fraction of the characteristic length L = sqrt(width * height) of the
+#                     cross-section's bounding box (lengths, line widths and font sizes:
+#                     everything drawn scales with the domain)
+#         *_em        multiple of the base font size (figure layout)
+#         others      dimensionless numbers, degrees, colours or names as stated
 # --------------------------------------------------------------------------------------
-
-def setting(default, doc: str):
-    """Dataclass field with a documentation string (shown in the cfg file)."""
-    if isinstance(default, (list, tuple)):
-        return dataclass_field(default_factory=lambda: list(default), metadata={"doc": doc})
-    return dataclass_field(default=default, metadata={"doc": doc})
-
-
-class ConfigError(ValueError):
-    """Invalid settings file."""
-
 
 @dataclass
 class FigureSettings:
-    """Paper size and typography."""
-    domain_length_inches: float = setting(5.0, "[in] paper size of the characteristic length L")
-    max_side_inches: float = setting(16.0, "[in] upper limit for the longer side of the plot")
-    dpi: int = setting(200, "[-] resolution of the written image")
-    font_size: float = setting(0.0222, "[L] base font size (details text, vector key)")
-    min_font_size_pt: float = setting(6.0, "[pt] readability floor for the base font size")
-    title_font_scale: float = setting(1.25, "[-] title font size / base font size")
-    axis_font_scale: float = setting(1.25, "[-] axis labels and tick labels / base font size")
-    line_spacing: float = setting(1.35, "[-] line spacing of the detail text")
-    margin_left_em: float = setting(8.1, "[em] space for the vertical axis labels")
-    margin_right_em: float = setting(2.7, "[em] right margin")
-    margin_bottom_em: float = setting(5.9, "[em] space for the horizontal axis labels")
-    title_offset_em: float = setting(1.1, "[em] distance of the title from the top edge")
-    title_gap_em: float = setting(2.1, "[em] distance from the title to the detail text")
-    text_gap_em: float = setting(3.5, "[em] distance from the detail text to the plot")
-    colorbar_gap_em: float = setting(1.8, "[em] gap between plot and colour bar")
-    colorbar_width_em: float = setting(1.8, "[em] width of the colour bar")
-    colorbar_label_em: float = setting(8.6, "[em] space for colour-bar ticks and label")
-    vector_key_em: float = setting(3.2, "[em] extra bottom space for the vector key")
-    vector_key_offset_em: float = setting(2.0, "[em] height of the vector key above the bottom")
-    min_width_em: float = setting(54.0, "[em] minimal figure width (room for the title)")
-    axes_padding: float = setting(0.02, "[L] white space between the section and the axes")
+    """Paper size and layout.  The only absolute size is characteristic_size_inches."""
+    characteristic_size_inches: float = 5.0   # L is drawn this long (plot area = size^2)
+    max_long_side_inches: float = 16.0        # limit for very elongated sections
+    dpi: int = 200
+    font_size_fraction: float = 0.025         # base font size, x characteristic_size_inches
+    title_font_scale: float = 1.15            # title font = base font * scale
+    detail_font_scale: float = 0.9            # header details font = base font * scale
+    margin_left_em: float = 6.0
+    margin_right_em: float = 2.0
+    margin_bottom_em: float = 4.5
+    margin_top_em: float = 3.0                # in addition to the header lines
+    header_line_em: float = 1.5               # height of one header text line
+    vector_key_em: float = 2.5                # extra bottom margin for the vector key
+    colorbar_gap_em: float = 1.4
+    colorbar_width_em: float = 1.4
+    colorbar_label_em: float = 7.0
+    min_width_em: float = 48.0                # room for the header text
+    domain_padding_fraction: float = 0.01     # space between section and axes frame
+    domain_fill_color: str = "#f4f4f4"
 
 
 @dataclass
 class StreamlineSettings:
-    """Streamline count and style."""
-    count: int = setting(40, "[-] number of equal-flux levels (command line: --lines)")
-    line_width: float = setting(0.00222, "[L] width of black streamlines")
-    colored_width_scale: float = setting(1.5, "[-] width of coloured streamlines / line_width")
-    min_length: float = setting(0.01, "[L] shorter streamline fragments are not drawn")
-    colormap: str = setting("viridis", "matplotlib colour map for coloured streamlines")
+    count: int = 40                           # equal-flux levels (--lines overrides)
+    min_length_fraction: float = 0.01         # shorter fragments are discarded
+    width_fraction: float = 0.0022            # black lines
+    colored_width_fraction: float = 0.0033    # coloured lines
+    colormap: str = "viridis"
+    log_scale_floor: float = 1e-4             # log colour scale: lowest value / highest value
 
 
 @dataclass
 class BoundarySettings:
-    """Section outline and which patches are treated as impermeable walls."""
-    wall_width: float = setting(0.0039, "[L] line width of walls")
-    opening_width: float = setting(0.0039, "[L] line width of inlets/outlets")
-    wall_color: str = setting("black", "colour of walls")
-    opening_color: str = setting("#d62728", "colour of inlets/outlets (non-wall patches)")
-    fill_color: str = setting("#f4f4f4", "background colour of the section")
-    impermeable_patch_types: list = setting(
-        ["wall", "symmetryPlane", "symmetry", "empty", "wedge"],
-        "patch types without flow through them (psi constant along them)")
-    impermeable_velocity_conditions: list = setting(
-        ["noSlip", "slip", "partialSlip", "JohnsonJacksonParticleSlip"],
-        "velocity boundary conditions that make any patch impermeable")
+    """Which patches are impermeable (walls) and how the section outline is drawn."""
+    impermeable_patch_types: List[str] = dataclass_field(default_factory=lambda: [
+        "wall", "symmetryPlane", "symmetry", "empty", "wedge"])
+    impermeable_velocity_conditions: List[str] = dataclass_field(default_factory=lambda: [
+        "noSlip", "slip", "partialSlip", "JohnsonJacksonParticleSlip"])
+    wall_color: str = "black"
+    opening_color: str = "#d62728"            # inlets/outlets
+    wall_width_fraction: float = 0.0039
+    opening_width_fraction: float = 0.0039
 
 
 @dataclass
 class VectorSettings:
-    """Velocity vectors (--vectors): size and layout heuristics."""
-    reference_percentiles: list = setting(
-        [80.0, 90.0, 95.0, 98.0, 99.5],
-        "[-] area-weighted |U| percentiles tried as reference speed (best layout wins)")
-    reference_length: float = setting(0.10, "[L] arrow length at the reference speed")
-    shaft_width: float = setting(0.0036, "[L] arrow shaft width")
-    head_width: float = setting(3.2, "[-] arrow head width / shaft width")
-    head_length: float = setting(3.6, "[-] arrow head length / shaft width")
-    head_axis_length: float = setting(3.2, "[-] head length at the shaft / shaft width")
-    shrink_below_heads: float = setting(2.0, "[-] arrows shorter than this many head lengths "
-                                             "are scaled down as a whole")
-    min_length: float = setting(0.014, "[L] shorter arrows (very slow flow) are not drawn")
-    spacing: float = setting(0.09, "[L] arc-length distance of candidate positions on a line")
-    min_centre_distance: float = setting(0.07, "[L] minimal distance between arrow midpoints")
-    clearance: float = setting(0.006, "[L] minimal gap between the outlines of two arrows")
-    max_angle_deg: float = setting(10.0, "[deg] max. angle between velocity and streamline")
-    max_tip_offset: float = setting(0.12, "[-] max. tip distance from the streamline / arrow "
-                                          "length")
-    halo_width: float = setting(0.0044, "[L] white outline separating arrows from lines")
+    reference_percentiles: List[float] = dataclass_field(
+        default_factory=lambda: [80.0, 90.0, 95.0, 98.0, 99.5])  # tried for the reference speed
+    reference_length_fraction: float = 0.1    # arrow length at the reference speed
+    min_length_fraction: float = 0.014        # shorter arrows (very slow flow) are not drawn
+    spacing_fraction: float = 0.09            # arc length between candidate positions
+    min_centre_distance_fraction: float = 0.07  # arrow midpoints are at least this far apart
+    clearance_fraction: float = 0.006         # minimal gap between the outlines of two arrows
+    shaft_width_fraction: float = 0.0036
+    halo_width_fraction: float = 0.0044       # white outline separating arrows from lines
+    head_width: float = 3.2                   # in shaft widths (matplotlib quiver convention)
+    head_length: float = 3.6                  # in shaft widths
+    head_axis_length: float = 3.2             # in shaft widths
+    shrink_below_heads: float = 2.0           # shorter arrows are scaled down as a whole
+    max_angle_deg: float = 10.0               # max. angle between velocity and streamline
+    max_tip_offset_of_length: float = 0.12    # max. tip distance from the streamline / length
 
 
 @dataclass
 class NumericsSettings:
-    """Smoothing of the stream function before contouring (cost vs. smoothness)."""
-    refined_triangle_budget: int = setting(600_000, "[-] max. triangles after refinement")
-    max_refinement_level: int = setting(3, "[-] refinement levels (each splits triangles in 4)")
-    smooth_interpolation_node_limit: int = setting(
-        200_000, "[-] above this node count the cheaper 'geom' cubic interpolation is used")
+    plane_tolerance: float = 1e-9             # x mesh diagonal; points closer are moved off
+    on_boundary_tolerance: float = 1e-7       # x L; "end point lies on the boundary"
+    refined_triangle_budget: int = 600_000    # max. triangles of the smoothed psi field
+    max_refinement_level: int = 3             # each level splits every triangle into four
+    smooth_interpolation_node_limit: int = 200_000  # above: cheaper cubic interpolation
 
 
 @dataclass
 class PlotSettings:
-    """All settings; defaults are overridden by JSON files (see load)."""
+    """All settings; defaults here, overridden by the JSON settings file."""
     figure: FigureSettings = dataclass_field(default_factory=FigureSettings)
     streamlines: StreamlineSettings = dataclass_field(default_factory=StreamlineSettings)
     boundaries: BoundarySettings = dataclass_field(default_factory=BoundarySettings)
     vectors: VectorSettings = dataclass_field(default_factory=VectorSettings)
     numerics: NumericsSettings = dataclass_field(default_factory=NumericsSettings)
 
-    @classmethod
-    def default_file(cls) -> Path:
-        return Path(__file__).resolve().with_name(CONFIG_FILE_NAME)
+    @staticmethod
+    def default_path() -> Path:
+        return Path(__file__).resolve().with_name(SETTINGS_FILE_NAME)
 
     @classmethod
-    def load(cls, paths: Sequence[Path]) -> "PlotSettings":
-        """Defaults, overridden by each existing file in turn (later files win)."""
+    def load(cls, path: Optional[Path] = None) -> "PlotSettings":
+        """Defaults overridden by the JSON file (missing file: defaults).  Keys starting
+        with '_' are comments; unknown keys and wrong types are errors."""
+        import json
         settings = cls()
-        for path in paths:
-            try:
-                data = json.loads(Path(path).read_text())
-            except json.JSONDecodeError as error:
-                raise ConfigError(f"{path}: invalid JSON ({error})") from None
-            if "plotStreamlines" in data:
-                data = data["plotStreamlines"]
-                if not isinstance(data, dict):
-                    raise ConfigError(f"{path}: 'plotStreamlines' must be a settings group")
-            settings.merge(data, str(path))
-            log(f"settings read from {path}")
+        path = cls.default_path() if path is None else Path(path)
+        if not path.is_file():
+            return settings
+        try:
+            document = json.loads(path.read_text())
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{path}: invalid JSON ({error})") from None
+        settings._update(document, path)
         return settings
 
-    def merge(self, data: dict, source: str = "settings") -> None:
-        """Apply {group: {key: value}}; keys starting with '_' are comments."""
-        groups = {f.name: getattr(self, f.name) for f in fields(self)}
-        for group_name, values in data.items():
-            if group_name.startswith("_"):
+    def _update(self, document: dict, path: Path) -> None:
+        from dataclasses import fields
+        sections = {f.name: getattr(self, f.name) for f in fields(self)}
+        for section_name, values in document.items():
+            if section_name.startswith("_"):
                 continue
-            if group_name not in groups or not isinstance(values, dict):
-                raise ConfigError(f"{source}: unknown settings group '{group_name}' "
-                                  f"(valid: {', '.join(groups)})")
-            group = groups[group_name]
-            known = {f.name: f for f in fields(group)}
+            if section_name not in sections or not isinstance(values, dict):
+                raise ValueError(f"{path}: unknown section '{section_name}' "
+                                 f"(valid: {', '.join(sections)})")
+            section = sections[section_name]
+            defaults = {f.name: getattr(section, f.name) for f in fields(section)}
             for key, value in values.items():
                 if key.startswith("_"):
                     continue
-                if key not in known:
-                    raise ConfigError(f"{source}: unknown setting '{group_name}.{key}' "
-                                      f"(valid: {', '.join(known)})")
-                setattr(group, key, self._checked(value, getattr(group, key),
-                                                  f"{source}: {group_name}.{key}"))
+                if key not in defaults:
+                    raise ValueError(f"{path}: unknown setting '{section_name}.{key}' "
+                                     f"(valid: {', '.join(defaults)})")
+                setattr(section, key, self._checked(value, defaults[key],
+                                                    f"{path}: {section_name}.{key}"))
 
     @staticmethod
-    def _checked(value, default, name: str):
-        if isinstance(default, bool) or isinstance(value, bool):
-            raise ConfigError(f"{name}: boolean values are not supported")
-        if isinstance(default, int):
-            if isinstance(value, int):
-                return value
-        elif isinstance(default, float):
-            if isinstance(value, (int, float)):
-                return float(value)
-        elif isinstance(default, str):
-            if isinstance(value, str):
-                return value
-        elif isinstance(default, list):
-            if isinstance(value, list):
-                return value
-        raise ConfigError(f"{name}: expected {type(default).__name__}, got {value!r}")
+    def _checked(value, default, where: str):
+        if isinstance(default, bool) or isinstance(default, str):
+            if type(value) is not type(default):
+                raise ValueError(f"{where} must be a {type(default).__name__}")
+            return value
+        if isinstance(default, (int, float)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{where} must be a number")
+            if isinstance(default, int) and not float(value).is_integer():
+                raise ValueError(f"{where} must be an integer")
+            return type(default)(value)
+        if isinstance(default, list):
+            if not isinstance(value, list):
+                raise ValueError(f"{where} must be a list")
+            return list(value)
+        return value
 
-    def to_json(self, with_docs: bool = True) -> str:
-        """The settings as JSON; with_docs adds a '_doc' entry to every group."""
-        data: Dict[str, dict] = {}
-        if with_docs:
-            data["_doc"] = {
-                "[L]": "fraction of the characteristic length L of the cross-section "
-                       "(square root of its area); used for everything drawn in the plot",
-                "[em]": "multiple of the font size; used for text layout",
-                "[-]": "dimensionless",
-                "keys": "keys starting with '_' are comments; missing keys keep the defaults"}
-        for group_field in fields(self):
-            group = getattr(self, group_field.name)
-            values: Dict[str, object] = {}
-            if with_docs:
-                values["_doc"] = {f.name: f.metadata.get("doc", "") for f in fields(group)}
-            values.update({f.name: getattr(group, f.name) for f in fields(group)})
-            data[group_field.name] = values
-        return json.dumps(data, indent=2) + "\n"
+    def to_dict(self) -> dict:
+        from dataclasses import asdict
+        return asdict(self)
+
+    def write(self, path: Path) -> None:
+        import json
+        document = {"_units": "*_fraction: fraction of the characteristic length "
+                              "L = sqrt(width * height) of the cross-section; *_em: multiple "
+                              "of the base font size; *_inches: paper size; others as named",
+                    **self.to_dict()}
+        Path(path).write_text(json.dumps(document, indent=2) + "\n")
+
+
+class DrawingScale:
+    """Single conversion point between the domain and the paper.
+
+    The characteristic length L = sqrt(width * height) of the section's bounding box is
+    drawn characteristic_size_inches long (less if the long side would exceed
+    max_long_side_inches).  Every geometric size of the plot (lengths, line widths) is a
+    fraction of L, text sizes are fractions of characteristic_size_inches, and layout
+    distances multiples of the font size.  So the picture of a geometrically similar
+    domain is identical, whatever its physical size.
+    """
+
+    def __init__(self, section: "PlaneSection", figure: FigureSettings):
+        self.characteristic_length = section.characteristic_length
+        inches_per_metre = figure.characteristic_size_inches / self.characteristic_length
+        longest = float(section.extent.max())
+        self.inches_per_metre = min(inches_per_metre, figure.max_long_side_inches / longest)
+        # text refers to the paper size, so it stays readable when a very elongated section
+        # is drawn smaller (max_long_side_inches); otherwise identical to points(fraction)
+        self.font_size_pt = (figure.font_size_fraction * figure.characteristic_size_inches
+                             * POINTS_PER_INCH)
+
+    def length(self, fraction: float) -> float:
+        """Domain length [m] of a fraction of L."""
+        return fraction * self.characteristic_length
+
+    def inches(self, fraction: float) -> float:
+        return self.length(fraction) * self.inches_per_metre
+
+    def points(self, fraction: float) -> float:
+        """Printed size [pt] (line widths, fonts) of a fraction of L."""
+        return self.inches(fraction) * POINTS_PER_INCH
+
+    def em_inches(self, em: float) -> float:
+        """Layout distance [in] given in multiples of the base font size."""
+        return em * self.font_size_pt / POINTS_PER_INCH
 
 
 def log(message: str) -> None:
-    """Progress and diagnostics go to stderr (stdout stays clean, e.g. for --print-config)."""
-    print(f"plotStreamlines: {message}", file=sys.stderr, flush=True)
+    print(f"plotStreamlines: {message}", flush=True)
 
 
 # --------------------------------------------------------------------------------------
@@ -596,13 +601,11 @@ class BoundaryPatch:
     start_face: int
     n_faces: int
     velocity_condition: str = ""      # boundary condition type of the plotted velocity
-    is_impermeable: bool = False      # no flow through the patch (see classified)
 
-    def classified(self, velocity_condition: str, rules: "BoundarySettings") -> "BoundaryPatch":
-        """Copy with the velocity condition and the impermeability decided by `rules`."""
-        impermeable = (self.patch_type in rules.impermeable_patch_types
-                       or velocity_condition in rules.impermeable_velocity_conditions)
-        return replace(self, velocity_condition=velocity_condition, is_impermeable=impermeable)
+    def is_impermeable(self, rules: BoundarySettings) -> bool:
+        """No flow through the patch (walls, symmetry planes, slip/no-slip conditions)."""
+        return (self.patch_type in rules.impermeable_patch_types
+                or self.velocity_condition in rules.impermeable_velocity_conditions)
 
 
 class PolyMesh:
@@ -639,9 +642,8 @@ class PolyMesh:
                 while (token := reader.next_token()) != ";":
                     words.append(token)
                 entries[key] = " ".join(words)
-            patch = BoundaryPatch(name, entries.get("type", "patch"),
-                                  int(entries["startFace"]), int(entries["nFaces"]))
-            patches.append(patch.classified("", BoundarySettings()))
+            patches.append(BoundaryPatch(name, entries.get("type", "patch"),
+                                         int(entries["startFace"]), int(entries["nFaces"])))
         return patches
 
     def face_points(self, face: int) -> np.ndarray:
@@ -878,13 +880,17 @@ class PlaneSection:
     def __post_init__(self):
         self._triangulation = None
         self._trifinder = None
+        self.classify_boundaries(None, BoundarySettings())
 
-    def classify_boundaries(self, velocity_field: "VolumeField",
-                            rules: Optional[BoundarySettings] = None) -> None:
-        """Decide which patches are impermeable from patch types and velocity conditions."""
-        rules = rules or BoundarySettings()
-        self.patches = [p.classified(velocity_field.boundary_conditions.get(p.name, ""), rules)
-                        for p in self.patches]
+    def classify_boundaries(self, velocity_field: Optional["VolumeField"],
+                            rules: BoundarySettings) -> None:
+        """Decide which patches are impermeable, from the patch types and the boundary
+        conditions of the plotted velocity field."""
+        if velocity_field is not None:
+            self.patches = [replace(p, velocity_condition=velocity_field.boundary_conditions.get(
+                p.name, "")) for p in self.patches]
+        self._patch_impermeable = np.array([p.is_impermeable(rules) for p in self.patches],
+                                           dtype=bool)
 
     # ---- geometry helpers ------------------------------------------------------------
     @property
@@ -901,8 +907,8 @@ class PlaneSection:
 
     @property
     def characteristic_length(self) -> float:
-        """L = sqrt(section area): the unit of all relative sizes (settings marked [L])."""
-        return float(np.sqrt(self.areas.sum()))
+        """L = sqrt(width * height) of the bounding box: the unit of all relative sizes."""
+        return float(math.sqrt(max(self.extent[0] * self.extent[1], 1e-300)))
 
     @property
     def triangulation(self):
@@ -983,8 +989,9 @@ class PlaneSection:
     @property
     def boundary_is_impermeable(self) -> np.ndarray:
         """Per boundary segment: True for walls and other no-flow patches."""
-        return np.array([self.patches[p].is_impermeable for p in self.boundary_patches],
-                        dtype=bool)
+        if len(self.boundary_patches) == 0:
+            return np.zeros(0, dtype=bool)
+        return self._patch_impermeable[self.boundary_patches]
 
     def _boundary_values(self, field: VolumeField) -> np.ndarray:
         return field.boundary_face_values[self.boundary_faces - self.first_boundary_face]
@@ -1041,13 +1048,14 @@ class FaceIntersections:
 class MeshSlicer:
     """Cuts an OpenFOAM polyMesh with a plane into a PlaneSection."""
 
-    def __init__(self, mesh: PolyMesh):
+    def __init__(self, mesh: PolyMesh, numerics: Optional[NumericsSettings] = None):
         self.mesh = mesh
+        self.numerics = numerics or NumericsSettings()
 
     def cut(self, plane: CrossSectionPlane) -> PlaneSection:
         mesh = self.mesh
         size = float(np.linalg.norm(np.ptp(mesh.points, axis=0)))
-        tolerance = PLANE_DEGENERACY_TOLERANCE * size
+        tolerance = self.numerics.plane_tolerance * size
         distance = plane.signed_distance(mesh.points)
         distance = np.where(np.abs(distance) < tolerance, tolerance, distance)  # none on plane
 
@@ -1444,7 +1452,7 @@ class StreamlineExtractor:
         return levels, step
 
     def extract(self, count: Optional[int] = None) -> Tuple[List[Streamline], float]:
-        """Streamlines at `count` (default: settings) equal-flux levels, and the flux step."""
+        """Streamlines at `count` equal-flux levels (default: settings) and the flux step."""
         count = count or self.settings.count
         from matplotlib.figure import Figure
         low, high = self.stream_function.value_range
@@ -1454,7 +1462,7 @@ class StreamlineExtractor:
         triangulation, psi = self._smooth_stream_function()
         levels, step = self.levels(count)
         contours = Figure().add_subplot().tricontour(triangulation, psi, levels=levels)
-        min_length = self.settings.min_length * self.section.characteristic_length
+        min_length = self.settings.min_length_fraction * self.section.characteristic_length
         streamlines = []
         for level, path in zip(contours.levels, contours.get_paths()):
             for points, closed in self._split_path(path):
@@ -1519,7 +1527,7 @@ class StreamlineExtractor:
         k = min(8, len(segments))
         _, candidates = tree.query(points, k=k)
         candidates = candidates.reshape(len(points), k)
-        tolerance = ON_BOUNDARY_TOLERANCE * section.characteristic_length
+        tolerance = self.numerics.on_boundary_tolerance * section.characteristic_length
         wall_psi = self.stream_function.values[segments[:, 0]]
         for node, point, options in zip(boundary_nodes, points, candidates):
             distance = GeometryTools.point_segments_distance(point, a[options], b[options])
@@ -1537,7 +1545,9 @@ class StreamlineQualityReport:
     """
 
     def __init__(self, section: PlaneSection, streamlines: List[Streamline],
-                 velocity_sampler: SectionFieldSampler):
+                 velocity_sampler: SectionFieldSampler,
+                 numerics: Optional[NumericsSettings] = None):
+        numerics = numerics or NumericsSettings()
         self.total = len(streamlines)
         self.closed = sum(line.is_closed for line in streamlines)
         open_lines = [line for line in streamlines if not line.is_closed]
@@ -1545,7 +1555,7 @@ class StreamlineQualityReport:
         self.ends_on_impermeable = 0
         if open_lines:
             ends = np.vstack([line.points[[0, -1]] for line in open_lines])
-            tolerance = ON_BOUNDARY_TOLERANCE * section.characteristic_length
+            tolerance = numerics.on_boundary_tolerance * section.characteristic_length
             on_boundary = section.distance_to_boundary(ends) <= tolerance
             self.boundary_to_boundary = int(on_boundary.reshape(-1, 2).all(axis=1).sum())
             openings = ~section.boundary_is_impermeable
@@ -1606,8 +1616,8 @@ class VelocityVectorLayout:
     """Greedy, collision-free placement of velocity arrows along the streamlines.
 
     Arrow length is proportional to |U| with one scale for the whole plot (accurate
-    vectors); the arrow at the reference speed is VectorSettings.reference_length * L long.
-    All sizes are fractions of the characteristic length L of the section.  Candidate positions are spread evenly along every streamline and
+    vectors); the arrow at the reference speed is reference_length_fraction * L long.
+    Candidate positions are spread evenly along every streamline and
     tried round-robin (first one position on every line, then a second, ...).  Every arrow
     starts ON its streamline (the tail is a point of the curve) and shows the velocity
     there.  A candidate is accepted only if
@@ -1624,19 +1634,18 @@ class VelocityVectorLayout:
     def __init__(self, section: PlaneSection, velocity_sampler: SectionFieldSampler,
                  reference_speed: float, settings: Optional[VectorSettings] = None):
         self.settings = settings = settings or VectorSettings()
-        length = section.characteristic_length
+        size = section.characteristic_length
         self.section = section
         self.velocity_sampler = velocity_sampler
         self.reference_speed = reference_speed
         self.rejected_misaligned = 0
-        self.length_per_speed = settings.reference_length * length / reference_speed
-        self.shaft_width = settings.shaft_width * length
+        self.length_per_speed = settings.reference_length_fraction * size / reference_speed
+        self.shaft_width = settings.shaft_width_fraction * size
         self.head_radius = 0.5 * settings.head_width * self.shaft_width
-        self.min_length = settings.min_length * length
-        self.spacing = settings.spacing * length
-        self.min_centre_distance = settings.min_centre_distance * length
-        self.clearance = settings.clearance * length
-        self.min_alignment = math.cos(math.radians(settings.max_angle_deg))
+        self.min_length = settings.min_length_fraction * size
+        self.spacing = settings.spacing_fraction * size
+        self.min_centre_distance = settings.min_centre_distance_fraction * size
+        self.clearance = settings.clearance_fraction * size
 
     @staticmethod
     def speed_percentile(section: PlaneSection, velocity_sampler: SectionFieldSampler,
@@ -1645,22 +1654,26 @@ class VelocityVectorLayout:
         n_vertices = len(section.vertices)
         speed = np.linalg.norm(velocity_sampler.nodal_values[n_vertices:], axis=1)
         order = np.argsort(speed)
-        cumulative = np.cumsum(section.areas[order]) / section.areas.sum()
-        index = min(np.searchsorted(cumulative, percentile / 100.0), len(order) - 1)
-        return float(speed[order][index]) or float(speed.max()) or 1.0
+        areas = section.areas[order]
+        # continuous weighted percentile: interpolate between area-centred positions
+        position = (np.cumsum(areas) - 0.5 * areas) / areas.sum()
+        value = float(np.interp(percentile / 100.0, position, speed[order]))
+        return value or float(speed.max()) or 1.0
 
     @classmethod
     def best_layout(cls, section: PlaneSection, velocity_sampler: SectionFieldSampler,
-                    streamlines: List[Streamline], settings: Optional[VectorSettings] = None,
-                    reference_speed: Optional[float] = None
+                    streamlines: List[Streamline],
+                    reference_speed: Optional[float] = None,
+                    settings: Optional[VectorSettings] = None
                     ) -> Tuple["VelocityVectorLayout", List[VelocityVector]]:
         """Layout for the given reference speed or, if None, for the candidate reference
         speed that gives the most streamlines at least one arrow (then: most arrows)."""
+        settings = settings or VectorSettings()
         if reference_speed is not None:
             layout = cls(section, velocity_sampler, reference_speed, settings)
             return layout, layout.place(streamlines)
         best = None
-        for percentile in (settings or VectorSettings()).reference_percentiles:
+        for percentile in settings.reference_percentiles:
             speed = cls.speed_percentile(section, velocity_sampler, percentile)
             layout = cls(section, velocity_sampler, speed, settings)
             vectors = layout.place(streamlines, verbose=False)
@@ -1680,7 +1693,7 @@ class VelocityVectorLayout:
         accepted: List[VelocityVector] = []
         buckets: Dict[Tuple[int, int], List[int]] = {}
         longest = self.length_per_speed * max(self.velocity_sampler.value_range[1],
-                                              -self.velocity_sampler.value_range[0], 0.0)
+                                              -self.velocity_sampler.value_range[0], 1e-300)
         bucket_size = max(longest + 2.0 * self.head_radius + self.clearance,
                           self.min_centre_distance)
         for (rank, line_id, s, anchor), velocity in zip(candidates, velocities):
@@ -1746,7 +1759,8 @@ class VelocityVectorLayout:
             return None
         direction = velocity / speed
         tangent = line.tangent_at(s)
-        if abs(float(np.dot(direction, tangent))) < self.min_alignment:
+        if abs(float(np.dot(direction, tangent))) < math.cos(math.radians(
+                self.settings.max_angle_deg)):
             self.rejected_misaligned += 1
             return None
         tip = tail + length * direction
@@ -1754,7 +1768,7 @@ class VelocityVectorLayout:
             return None
         nearby = line.portion(s - 2.0 * length, s + 2.0 * length)
         offset = GeometryTools.point_segments_distance(tip, nearby[:-1], nearby[1:]).min()
-        if offset > self.settings.max_tip_offset * length:
+        if offset > self.settings.max_tip_offset_of_length * length:
             return None
         return VelocityVector(tail, velocity, tip, line_id)
 
@@ -1790,6 +1804,7 @@ class LineColoring:
     sampler: Optional[SectionFieldSampler] = None
     scale: ColorScale = ColorScale.LINEAR
     value_range: Optional[Tuple[float, float]] = None   # None: full range of the field
+    log_scale_floor: float = StreamlineSettings.log_scale_floor
 
     @classmethod
     def black(cls) -> "LineColoring":
@@ -1797,7 +1812,8 @@ class LineColoring:
 
     @classmethod
     def from_field(cls, section: PlaneSection, field: VolumeField, scale: ColorScale,
-                   value_range: Optional[Tuple[float, float]]) -> "LineColoring":
+                   value_range: Optional[Tuple[float, float]],
+                   log_scale_floor: float = StreamlineSettings.log_scale_floor) -> "LineColoring":
         if field.n_components == 1:
             transform, name = (lambda v: v), field.name
         else:
@@ -1805,18 +1821,24 @@ class LineColoring:
             name = f"|{field.name}|"
         values = section.nodal_values(field, transform, BoundaryTreatment.FIELD_VALUES)
         label = f"{name} [{field.unit}]" if field.unit else name
-        return cls(label, SectionFieldSampler(section, values), scale, value_range)
+        return cls(label, SectionFieldSampler(section, values), scale, value_range,
+                   log_scale_floor)
 
     @property
     def is_colored(self) -> bool:
         return self.sampler is not None
 
-    def norm(self):
+    def norm(self, displayed_values: Optional[np.ndarray] = None):
         from matplotlib.colors import LogNorm, Normalize
-        low, high = self.value_range or self.sampler.value_range
+        values = self.sampler.nodal_values if displayed_values is None else displayed_values
+        finite_values = values[np.isfinite(values)]
+        data_range = ((float(finite_values.min()), float(finite_values.max()))
+                      if finite_values.size else self.sampler.value_range)
+        low, high = self.value_range or data_range
         if self.scale is ColorScale.LOGARITHMIC:
-            positive = self.sampler.nodal_values[self.sampler.nodal_values > 0]
-            floor = max(float(positive.min()) if positive.size else 1e-12, 1e-4 * high)
+            positive = finite_values[finite_values > 0]
+            floor = max(float(positive.min()) if positive.size else 1e-12,
+                        self.log_scale_floor * high)
             return LogNorm(vmin=max(low, floor), vmax=high, clip=True)
         return Normalize(vmin=low, vmax=high, clip=True)
 
@@ -1856,183 +1878,147 @@ class PlotAnnotation:
     details: List[str]
 
 
-class PlotScale:
-    """Converts the relative sizes of the settings into data units, points and inches.
-
-    [L]  sizes are fractions of the characteristic length L of the section;
-    [em] sizes are multiples of the base font size, which is itself a fraction of L.
-    The paper scale maps L to FigureSettings.domain_length_inches, reduced if the longer
-    side of the plot would exceed FigureSettings.max_side_inches.
-    """
-
-    POINTS_PER_INCH = 72.0
-
-    def __init__(self, section: PlaneSection, figure: FigureSettings):
-        self.figure = figure
-        self.length = section.characteristic_length
-        self.padding = figure.axes_padding * self.length
-        self.plotted_extent = section.extent + 2.0 * self.padding
-        self.inches_per_unit = min(figure.domain_length_inches / self.length,
-                                   figure.max_side_inches / float(self.plotted_extent.max()))
-        self.font_size_pt = max(self.points(figure.font_size), figure.min_font_size_pt)
-
-    def data(self, fraction: float) -> float:
-        """[L] -> data units (metres)."""
-        return fraction * self.length
-
-    def points(self, fraction: float) -> float:
-        """[L] -> typographic points on paper (line widths, fonts)."""
-        return fraction * self.length * self.inches_per_unit * self.POINTS_PER_INCH
-
-    def em_inches(self, ems: float) -> float:
-        """[em] -> inches on paper."""
-        return ems * self.font_size_pt / self.POINTS_PER_INCH
-
-    @property
-    def plot_size_inches(self) -> np.ndarray:
-        return self.plotted_extent * self.inches_per_unit
-
-
 class StreamlinePlotter:
     """Draws section outline, streamlines, optional velocity vectors and a colour bar.
 
-    All sizes come from PlotSettings through PlotScale (no absolute sizes in here).
+    All sizes come from the settings through a DrawingScale: geometry and line widths as
+    fractions of the characteristic length of the section, layout in multiples of the
+    font size (which is itself a fraction of that length).
     """
 
-    def __init__(self, section: PlaneSection, plane: CrossSectionPlane,
-                 settings: Optional[PlotSettings] = None):
+    def __init__(self, section: PlaneSection, plane: CrossSectionPlane, settings: PlotSettings):
         self.section = section
         self.plane = plane
-        self.settings = settings or PlotSettings()
-        self.scale = PlotScale(section, self.settings.figure)
+        self.settings = settings
+        self.scale = DrawingScale(section, settings.figure)
 
     def render(self, streamlines: List[Streamline], coloring: LineColoring,
                vectors: Sequence[VelocityVector], vector_layout: Optional[VelocityVectorLayout],
-               annotation: PlotAnnotation, output: Optional[Path], show: bool = False,
-               dpi: Optional[int] = None) -> None:
+               annotation: PlotAnnotation, output: Optional[Path], show: bool) -> None:
         import matplotlib
         if not show:
             matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        figure, scale = self.settings.figure, self.scale
-        axis_font = scale.font_size_pt * figure.axis_font_scale
-        fig, ax, cax = self._create_figure(plt, coloring.is_colored, bool(vectors),
-                                           len(annotation.details))
-        self._draw_domain(ax)
-        mappable = self._draw_streamlines(ax, streamlines, coloring)
-        if vectors:
-            self._draw_vectors(fig, ax, vectors, vector_layout)
-        if mappable is not None:
-            colorbar = fig.colorbar(mappable, cax=cax)
-            colorbar.set_label(coloring.label, fontsize=axis_font)
-            colorbar.ax.tick_params(labelsize=axis_font)
-        lower, upper = self.section.lower_corner, self.section.upper_corner
-        ax.set_xlim(lower[0] - scale.padding, upper[0] + scale.padding)
-        ax.set_ylim(lower[1] - scale.padding, upper[1] + scale.padding)
-        ax.set_aspect("equal")
-        ax.set_xlabel(self.plane.axis_label(0), fontsize=axis_font)
-        ax.set_ylabel(self.plane.axis_label(1), fontsize=axis_font)
-        ax.tick_params(labelsize=axis_font)
-        self._draw_text(fig, annotation)
-        if output is not None:
-            fig.savefig(output, dpi=dpi or figure.dpi)
-            log(f"written {output}")
-        if show:
-            plt.show()
-        plt.close(fig)
+        figure_settings, scale = self.settings.figure, self.scale
+        with matplotlib.rc_context({"font.size": scale.font_size_pt}):
+            fig, ax, cax, layout = self._create_figure(plt, coloring.is_colored, bool(vectors),
+                                                       1 + len(annotation.details))
+            self._draw_domain(ax)
+            mappable = self._draw_streamlines(ax, streamlines, coloring)
+            if vectors:
+                self._draw_vectors(fig, ax, vectors, vector_layout, layout)
+            if mappable is not None:
+                fig.colorbar(mappable, cax=cax).set_label(coloring.label)
+            lower, upper = self.section.lower_corner, self.section.upper_corner
+            pad = scale.length(figure_settings.domain_padding_fraction)
+            ax.set_xlim(lower[0] - pad, upper[0] + pad)
+            ax.set_ylim(lower[1] - pad, upper[1] + pad)
+            ax.set_aspect("equal")
+            ax.set_xlabel(self.plane.axis_label(0))
+            ax.set_ylabel(self.plane.axis_label(1))
+            self._draw_header(fig, annotation, layout)
+            if output is not None:
+                fig.savefig(output, dpi=figure_settings.dpi)
+                log(f"written {output}")
+            if show:
+                plt.show()
+            plt.close(fig)
 
-    def _draw_text(self, fig, annotation: PlotAnnotation) -> None:
-        figure, scale = self.settings.figure, self.scale
-        height, left = fig.get_figheight(), scale.em_inches(figure.margin_right_em)
-        title_y = scale.em_inches(figure.title_offset_em)
-        details_y = title_y + scale.em_inches(figure.title_gap_em)
-        fig.text(left / fig.get_figwidth(), 1.0 - title_y / height, annotation.title,
-                 fontsize=scale.font_size_pt * figure.title_font_scale, fontweight="bold",
-                 va="top", ha="left")
-        fig.text(left / fig.get_figwidth(), 1.0 - details_y / height,
-                 "\n".join(annotation.details), fontsize=scale.font_size_pt, va="top",
-                 ha="left", linespacing=figure.line_spacing)
-
-    def _create_figure(self, plt, with_colorbar: bool, with_vector_key: bool, detail_lines: int):
-        figure, scale = self.settings.figure, self.scale
+    def _create_figure(self, plt, with_colorbar: bool, with_vector_key: bool, text_lines: int):
+        """Figure and axes; returns (fig, ax, colorbar axes, layout distances in inches)."""
+        f, scale = self.settings.figure, self.scale
         em = scale.em_inches
-        plot_w, plot_h = scale.plot_size_inches
-        colorbar_space = em(figure.colorbar_gap_em + figure.colorbar_width_em
-                            + figure.colorbar_label_em) if with_colorbar else 0.0
-        top = em(figure.title_offset_em + figure.title_gap_em
-                 + detail_lines * figure.line_spacing + figure.text_gap_em)
-        bottom = em(figure.margin_bottom_em + (figure.vector_key_em if with_vector_key else 0.0))
-        margin_left, margin_right = em(figure.margin_left_em), em(figure.margin_right_em)
+        pad = 2.0 * scale.length(f.domain_padding_fraction)
+        plot_w, plot_h = (self.section.extent + pad) * scale.inches_per_metre
+        colorbar_space = (em(f.colorbar_gap_em + f.colorbar_width_em + f.colorbar_label_em)
+                          if with_colorbar else 0.0)
+        header = em(f.header_line_em) * text_lines
+        top = em(f.margin_top_em) + header
+        key = em(f.vector_key_em) if with_vector_key else 0.0
+        bottom = em(f.margin_bottom_em) + key
+        left_margin, right_margin = em(f.margin_left_em), em(f.margin_right_em)
         content_w = plot_w + colorbar_space
-        fig_w = max(margin_left + content_w + margin_right, em(figure.min_width_em))
-        left = margin_left + 0.5 * (fig_w - margin_left - content_w - margin_right)
+        fig_w = max(left_margin + content_w + right_margin, em(f.min_width_em))
+        left = left_margin + 0.5 * (fig_w - left_margin - content_w - right_margin)
         fig_h = bottom + plot_h + top
         fig = plt.figure(figsize=(fig_w, fig_h))
         ax = fig.add_axes([left / fig_w, bottom / fig_h, plot_w / fig_w, plot_h / fig_h])
         cax = None
         if with_colorbar:
-            cax = fig.add_axes([(left + plot_w + em(figure.colorbar_gap_em)) / fig_w,
-                                bottom / fig_h, em(figure.colorbar_width_em) / fig_w,
-                                plot_h / fig_h])
-        return fig, ax, cax
+            cax = fig.add_axes([(left + plot_w + em(f.colorbar_gap_em)) / fig_w, bottom / fig_h,
+                                em(f.colorbar_width_em) / fig_w, plot_h / fig_h])
+        layout = {"header_top": em(0.5 * f.margin_top_em), "line": em(f.header_line_em),
+                  "key_y": 0.5 * key, "plot_right": left + plot_w}
+        return fig, ax, cax, layout
+
+    def _draw_header(self, fig, annotation: PlotAnnotation, layout: dict) -> None:
+        f, height = self.settings.figure, fig.get_figheight()
+        x = self.scale.em_inches(f.margin_right_em) / fig.get_figwidth()
+        base = self.scale.font_size_pt
+        fig.text(x, 1.0 - layout["header_top"] / height, annotation.title,
+                 fontsize=base * f.title_font_scale, fontweight="bold", va="top", ha="left")
+        for i, line in enumerate(annotation.details, start=1):
+            y = 1.0 - (layout["header_top"] + i * layout["line"]) / height
+            fig.text(x, y, line, fontsize=base * f.detail_font_scale, va="top", ha="left")
 
     def _draw_domain(self, ax) -> None:
         from matplotlib.collections import LineCollection, PolyCollection
-        section, style = self.section, self.settings.boundaries
+        section, rules, scale = self.section, self.settings.boundaries, self.scale
         ax.add_collection(PolyCollection([section.vertices[p] for p in section.polygons],
-                                         facecolors=style.fill_color, edgecolors="none",
-                                         zorder=0))
+                                         facecolors=self.settings.figure.domain_fill_color,
+                                         edgecolors="none", zorder=0))
         segments = section.vertices[section.boundary_segments]
         is_wall = section.boundary_is_impermeable
-        ax.add_collection(LineCollection(segments[is_wall], colors=style.wall_color,
-                                         linewidths=self.scale.points(style.wall_width),
+        ax.add_collection(LineCollection(segments[is_wall], colors=rules.wall_color,
+                                         linewidths=scale.points(rules.wall_width_fraction),
                                          zorder=3, capstyle="projecting"))
         if (~is_wall).any():
-            ax.add_collection(LineCollection(segments[~is_wall], colors=style.opening_color,
-                                             linewidths=self.scale.points(style.opening_width),
-                                             zorder=3))
+            ax.add_collection(LineCollection(
+                segments[~is_wall], colors=rules.opening_color,
+                linewidths=scale.points(rules.opening_width_fraction), zorder=3))
 
     def _draw_streamlines(self, ax, streamlines: List[Streamline], coloring: LineColoring):
         from matplotlib.collections import LineCollection
+        settings, scale = self.settings.streamlines, self.scale
         if not streamlines:
             return None
-        style = self.settings.streamlines
-        width = self.scale.points(style.line_width)
         if not coloring.is_colored:
             ax.add_collection(LineCollection([l.points for l in streamlines], colors="black",
-                                             linewidths=width, zorder=2))
+                                             linewidths=scale.points(settings.width_fraction),
+                                             zorder=2))
             return None
         segments = np.concatenate([np.stack([l.points[:-1], l.points[1:]], axis=1)
                                    for l in streamlines])
         values = coloring.sampler(segments.mean(axis=1))[:, 0]
-        collection = LineCollection(segments, cmap=style.colormap, norm=coloring.norm(),
-                                    linewidths=width * style.colored_width_scale, zorder=2,
-                                    capstyle="round")
+        collection = LineCollection(segments, cmap=settings.colormap, norm=coloring.norm(values),
+                                    linewidths=scale.points(settings.colored_width_fraction),
+                                    zorder=2, capstyle="round")
         collection.set_array(np.ma.masked_invalid(values))
         ax.add_collection(collection)
         return collection
 
     def _draw_vectors(self, fig, ax, vectors: Sequence[VelocityVector],
-                      layout: VelocityVectorLayout) -> None:
-        style, scale = self.settings.vectors, self.scale
+                      layout: VelocityVectorLayout, figure_layout: dict) -> None:
+        settings = self.settings.vectors
         tails = np.array([v.tail for v in vectors])
         velocity = np.array([v.velocity for v in vectors])
-        arrow = dict(color="black", angles="xy", scale_units="xy",
+        style = dict(color="black", angles="xy", scale_units="xy",
                      scale=1.0 / layout.length_per_speed, units="xy", width=layout.shaft_width,
-                     headwidth=style.head_width, headlength=style.head_length,
-                     headaxislength=style.head_axis_length, minshaft=style.shrink_below_heads)
+                     headwidth=settings.head_width, headlength=settings.head_length,
+                     headaxislength=settings.head_axis_length,
+                     minshaft=settings.shrink_below_heads)
         # white copy with a thick outline underneath: a halo separating arrows from lines
         ax.quiver(tails[:, 0], tails[:, 1], velocity[:, 0], velocity[:, 1], pivot="tail",
-                  zorder=4, edgecolor="white", linewidth=scale.points(style.halo_width),
-                  **{**arrow, "color": "white"})
+                  zorder=4, edgecolor="white",
+                  linewidth=self.scale.points(settings.halo_width_fraction),
+                  **{**style, "color": "white"})
         quiver = ax.quiver(tails[:, 0], tails[:, 1], velocity[:, 0], velocity[:, 1],
-                           pivot="tail", zorder=5, **arrow)
+                           pivot="tail", zorder=5, **style)
         key_speed = float(f"{layout.reference_speed:.1g}")
-        key_y = scale.em_inches(self.settings.figure.vector_key_offset_em) / fig.get_figheight()
-        ax.quiverkey(quiver, ax.get_position().x1, key_y, key_speed, f"{key_speed:g} m/s",
-                     labelpos="W", coordinates="figure",
-                     fontproperties={"size": scale.font_size_pt})
+        ax.quiverkey(quiver, figure_layout["plot_right"] / fig.get_figwidth(),
+                     figure_layout["key_y"] / fig.get_figheight(), key_speed,
+                     f"{key_speed:g} m/s", labelpos="W", coordinates="figure")
 
 
 # --------------------------------------------------------------------------------------
@@ -2042,48 +2028,42 @@ class StreamlinePlotter:
 class StreamlinePlotApplication:
     """Command-line front end: reads the case, builds the streamlines, writes the picture."""
 
-    def __init__(self, options: argparse.Namespace):
+    def __init__(self, options: argparse.Namespace, settings: Optional[PlotSettings] = None):
         self.options = options
-        self.settings = self.load_settings(options)
+        self.settings = settings or PlotSettings()
+        if options.lines:
+            self.settings.streamlines.count = options.lines
+        if options.dpi:
+            self.settings.figure.dpi = options.dpi
         self.case = CaseReader(Path(options.case))
-
-    @staticmethod
-    def load_settings(options: argparse.Namespace) -> PlotSettings:
-        """Defaults <- plotStreamlines node in utils.cfg <- --config file."""
-        paths = [PlotSettings.default_file()] if PlotSettings.default_file().is_file() else []
-        if options.config:
-            if not Path(options.config).is_file():
-                raise FileNotFoundError(f"settings file {options.config} not found")
-            paths.append(Path(options.config))
-        return PlotSettings.load(paths)
 
     def run(self) -> Path:
         opts = self.options
         case, mesh = self.case, self.case.mesh
         time = case.resolve_time(opts.field, opts.time)
+        settings = self.settings
         plane = self._build_plane()
-        section = MeshSlicer(mesh).cut(plane)
+        section = MeshSlicer(mesh, settings.numerics).cut(plane)
 
         velocity_field = case.read_field(time, opts.field)
         if velocity_field.value_type != "vector":
             raise ValueError(f"'{opts.field}' is not a vector field")
-        section.classify_boundaries(velocity_field, self.settings.boundaries)
+        section.classify_boundaries(velocity_field, settings.boundaries)
         velocity = SectionFieldSampler(section, section.nodal_values(
             velocity_field, plane.in_plane_components, BoundaryTreatment.IMPERMEABLE_BOUNDARIES))
 
         stream_function = StreamFunction(section, velocity, section.opening_face_values(
             velocity_field, plane.in_plane_components))
         streamlines, flux_step = StreamlineExtractor(
-            section, stream_function, self.settings.streamlines,
-            self.settings.numerics).extract(opts.lines)
-        report = StreamlineQualityReport(section, streamlines, velocity)
+            section, stream_function, settings.streamlines, settings.numerics).extract()
+        report = StreamlineQualityReport(section, streamlines, velocity, settings.numerics)
         log(report.summary())
 
         coloring = self._build_coloring(section, velocity_field, time)
         vectors, layout = [], None
         if opts.vectors:
             layout, vectors = VelocityVectorLayout.best_layout(
-                section, velocity, streamlines, self.settings.vectors, opts.vector_reference)
+                section, velocity, streamlines, opts.vector_reference, settings.vectors)
 
         output = Path(opts.output) if opts.output else \
             Path(opts.case) / f"{opts.field.replace('.', '')}.png"
@@ -2095,8 +2075,8 @@ class StreamlinePlotApplication:
                      f"\u0394\u03c8 = {flux_step:.3g} m\u00b2/s (line density \u221d |U|)",
                      f"lines show the divergence-free part of the in-plane velocity; "
                      f"non-solenoidal part: {100 * stream_function.fit_residual:.0f} %"])
-        StreamlinePlotter(section, plane, self.settings).render(
-            streamlines, coloring, vectors, layout, annotation, output, opts.show, opts.dpi)
+        StreamlinePlotter(section, plane, settings).render(streamlines, coloring, vectors, layout,
+                                                           annotation, output, opts.show)
         return output
 
     def _build_plane(self) -> CrossSectionPlane:
@@ -2125,11 +2105,12 @@ class StreamlinePlotApplication:
             return LineColoring.black()
         scale = ColorScale(opts.color_scale)
         value_range = tuple(opts.color_range) if opts.color_range else None
+        floor = self.settings.streamlines.log_scale_floor
         if opts.color in ("", VELOCITY_MAGNITUDE_COLOR):
-            return LineColoring.from_field(section, velocity_field, scale, value_range)
+            return LineColoring.from_field(section, velocity_field, scale, value_range, floor)
         name = ColorFieldResolver(self.case, time, opts.field).resolve(opts.color)
         return LineColoring.from_field(section, self.case.read_field(time, name), scale,
-                                       value_range)
+                                       value_range, floor)
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -2168,27 +2149,30 @@ def build_argument_parser() -> argparse.ArgumentParser:
                            "automatically so that most streamlines get an arrow); lower values "
                            "give longer arrows")
     look.add_argument("--lines", type=int,
-                      help="number of equal-flux levels (default: streamlines.count of the "
-                           "settings)")
+                      help="number of equal-flux levels (default: streamlines.count setting)")
     look.add_argument("-o", "--output", help="output image (default: <field without dots>.png)")
-    look.add_argument("--dpi", type=int, help="image resolution (default: figure.dpi)")
+    look.add_argument("--dpi", type=int, help="image resolution (default: figure.dpi setting)")
     look.add_argument("--show", action="store_true", help="also open an interactive window")
-    config = parser.add_argument_group("settings")
-    config.add_argument("--config", metavar="FILE",
-                        help="JSON settings applied on top of utils.cfg (only the keys to "
-                             "change are needed)")
-    config.add_argument("--print-config", action="store_true",
-                        help="print the effective settings (with documentation) and exit")
+    config = parser.add_argument_group("settings file")
+    config.add_argument("--config", metavar="JSON",
+                        help=f"settings file (default: {SETTINGS_FILE_NAME} next to the script; "
+                             f"built-in defaults if absent)")
+    config.add_argument("--write-config", metavar="JSON",
+                        help="write the effective settings to a JSON file and exit")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     options = build_argument_parser().parse_args(argv)
     try:
-        if options.print_config:
-            print(StreamlinePlotApplication.load_settings(options).to_json(), end="")
+        settings = PlotSettings.load(Path(options.config) if options.config else None)
+        if options.config and not Path(options.config).is_file():
+            raise FileNotFoundError(f"settings file {options.config} not found")
+        if options.write_config:
+            settings.write(Path(options.write_config))
+            log(f"settings written to {options.write_config}")
             return 0
-        StreamlinePlotApplication(options).run()
+        StreamlinePlotApplication(options, settings).run()
     except (FileNotFoundError, ValueError, FoamFormatError) as error:
         log(f"error: {error}")
         return 1
