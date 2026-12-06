@@ -14,11 +14,14 @@ Problem
 
 Demo of OpenFOAM custom post processing
 ========================================
-- streamlines plots
+- centralization of boundary conditions
 
 - plots after postProcessing results
 
+- streamlines plots
+
 - cfd campaign management
+
 
 ![A case from the CFD-campaign](cfdCampaigns/gas2dNzzl/0005_oNoz_0.1_Uj_10/0005_oNoz_0.1_Uj_10_202612061752.png)
 
